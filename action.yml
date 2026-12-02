@@ -1,0 +1,76 @@
+name: PR merge gate
+description: Block a pull request while it has merge conflicts or review threads the author has not answered or resolved.
+author: Howdy
+branding:
+  icon: git-pull-request
+  color: green
+
+inputs:
+  github-token:
+    description: Token used to read the pull request (and post a status when status-context is set).
+    required: false
+    default: ${{ github.token }}
+  mode:
+    description: "check: evaluate one pull request. sweep: re-evaluate every open pull request and refresh its commit status (needs status-context)."
+    required: false
+    default: check
+  pr-number:
+    description: Pull request to check. Defaults to the pull request of the triggering event.
+    required: false
+    default: ''
+  check-conflicts:
+    description: Fail when the pull request conflicts with its base branch.
+    required: false
+    default: 'true'
+  fail-on-unknown:
+    description: Fail when GitHub has still not computed mergeability after max-attempts.
+    required: false
+    default: 'false'
+  review-threads:
+    description: "enforce: unanswered review threads fail the check. warn: annotate only. off: do not read review threads."
+    required: false
+    default: enforce
+  review-threads-mode:
+    description: "respond-or-resolve: a thread is cleared by a reply from the PR author or by resolving it. resolve-only: only resolving clears it."
+    required: false
+    default: respond-or-resolve
+  ignore-outdated:
+    description: Treat review threads on outdated diffs as addressed.
+    required: false
+    default: 'false'
+  include-draft:
+    description: Check review threads on draft pull requests too.
+    required: false
+    default: 'false'
+  skip-base-refs:
+    description: Comma- or newline-separated base branches whose pull requests skip the review-thread check (for example release PRs).
+    required: false
+    default: ''
+  status-context:
+    description: When set, also post a commit status with this context on the pull request head. Needs statuses write permission.
+    required: false
+    default: ''
+  fail-job:
+    description: In check mode, fail the step when the pull request is blocked.
+    required: false
+    default: 'true'
+  max-attempts:
+    description: How many times to poll while GitHub computes mergeability.
+    required: false
+    default: '15'
+  delay-seconds:
+    description: Seconds between mergeability polls.
+    required: false
+    default: '2'
+
+outputs:
+  result:
+    description: proceed | conflict | unresolved-comments | unknown | skipped | error
+  mergeable:
+    description: proceed | conflict | unknown | skipped | error
+  review-threads:
+    description: proceed | unresolved | warn | skipped | error
+
+runs:
+  using: node24
+  main: index.mjs

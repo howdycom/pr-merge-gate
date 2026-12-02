@@ -1,0 +1,11 @@
+{
+  "name": "pr-merge-gate",
+  "private": true,
+  "type": "module",
+  "description": "GitHub Action that blocks pull requests with merge conflicts or unanswered review threads.",
+  "license": "MIT",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "test": "node --test --experimental-test-coverage --test-coverage-lines=100 --test-coverage-branches=95 --test-coverage-functions=95 --test-coverage-include='src/**' 'test/*.test.mjs'"
+  }
+}

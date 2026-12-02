@@ -1,0 +1,40 @@
+name: PR merge gate
+
+# Dogfood: this repository gates its own pull requests with the action at the
+# base branch's commit. The job never runs pull request code — it checks out
+# the BASE sha and only calls the GitHub API.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  pull_request_review:
+    types: [submitted, dismissed]
+  pull_request_review_comment:
+    types: [created, edited, deleted]
+  schedule:
+    - cron: '*/15 * * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-merge-gate-${{ github.event.pull_request.number || 'sweep' }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          persist-credentials: false
+      - uses: ./
+        with:
+          mode: ${{ github.event_name == 'schedule' && 'sweep' || 'check' }}
+          status-context: pr-merge-gate
