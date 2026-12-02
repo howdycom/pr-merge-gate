@@ -9,8 +9,11 @@ PATs, or private repository content in the report.
 ## Design
 
 - The action never checks out or runs code from the pull request. It only
-  reads the GitHub API, so it is safe on `pull_request`, `pull_request_review`
-  and `schedule` triggers alike.
+  reads the GitHub API.
+- Run it only from triggers that use the default branch's workflow file
+  (`pull_request_target`, `workflow_run`, `schedule`, `workflow_dispatch`),
+  as the files in `examples/` do. On `pull_request` or review triggers a
+  branch can edit the workflow and use `statuses: write` to fake the check.
 - It has no runtime dependencies: plain Node 24 and `fetch`. Nothing is
   installed when the action runs.
 - The token is read from the `github-token` input and sent only to the

@@ -1,0 +1,20 @@
+name: PR merge gate review events
+
+# Relay only. Review events run workflows from the pull request's own branch,
+# so this one gets no permissions and does nothing; its completion wakes
+# pr-merge-gate.yml through workflow_run, which runs from the default branch.
+
+on:
+  pull_request_review:
+    types: [submitted, dismissed]
+  pull_request_review_comment:
+    types: [created, edited, deleted]
+
+permissions: {}
+
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo "Review activity recorded; pr-merge-gate.yml re-checks this pull request."

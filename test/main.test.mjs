@@ -4,7 +4,15 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
 
-import { combineResult, errorMessage, isBlocking, readInputs, statusDescription, statusState } from '../src/gate.mjs'
+import {
+  combineResult,
+  errorMessage,
+  isBlocking,
+  readInputs,
+  statusDescription,
+  statusState,
+  worstVerdict,
+} from '../src/gate.mjs'
 import { pullRequestNumberFromEvent, run } from '../src/main.mjs'
 import { fakeFetch, mergeableBody, noSleep, thread, threadsBody } from './helpers.mjs'
 
@@ -256,5 +264,137 @@ describe('run: sweep mode', () => {
     const notArray = setup({ mode: 'sweep', 'status-context': 'gate' })
     const { impl: objImpl } = fakeFetch({ rest: { 'GET /repos/o/r/pulls?state=open&per_page=100&page=1': () => ({}) } })
     assert.equal(await run(notArray.env, { log: notArray.log, fetchImpl: objImpl }), 0)
+  })
+})
+
+describe('drafts', () => {
+  it('skips a draft entirely, conflicts included, unless include-draft', async () => {
+    const draftRoutes = {
+      mergeable: () => mergeableBody({ mergeable: 'CONFLICTING', isDraft: true }),
+      threads: () => threadsBody({ isDraft: true, threads: [thread({ authors: ['bob'] })] }),
+    }
+    const skipped = setup({ 'pr-number': '1' })
+    assert.equal(await run(skipped.env, { log: skipped.log, fetchImpl: fakeFetch(draftRoutes).impl, sleepImpl: noSleep }), 0)
+    assert.match(skipped.outputs(), /result=skipped\nmergeable=skipped\nreview-threads=skipped/)
+
+    const included = setup({ 'pr-number': '1', 'include-draft': 'true' })
+    assert.equal(await run(included.env, { log: included.log, fetchImpl: fakeFetch(draftRoutes).impl, sleepImpl: noSleep }), 1)
+    assert.match(included.outputs(), /result=unresolved-comments\nmergeable=conflict/)
+  })
+
+  it('does not keep polling a draft whose mergeability is unknown', async () => {
+    const ctx = setup({ 'pr-number': '1', 'max-attempts': '5' })
+    const { impl, calls } = fakeFetch({ mergeable: () => mergeableBody({ mergeable: 'UNKNOWN', isDraft: true }) })
+    assert.equal(await run(ctx.env, { log: ctx.log, fetchImpl: impl, sleepImpl: noSleep }), 0)
+    assert.equal(calls.length, 1)
+  })
+})
+
+describe('shared head commits', () => {
+  it('picks the most severe verdict', () => {
+    const pick = worstVerdict([{ result: 'proceed' }, { result: 'unresolved-comments' }, { result: 'skipped' }])
+    assert.equal(pick.result, 'unresolved-comments')
+  })
+
+  it('publishes the worst verdict of every open PR on the same head commit', async () => {
+    const ctx = setup({ 'pr-number': '1', 'status-context': 'gate' })
+    const posted = []
+    const { impl } = fakeFetch({
+      mergeable: () => mergeableBody({}),
+      threads: ({ number }) =>
+        number === 2
+          ? threadsBody({ baseRefName: 'develop', threads: [thread({ authors: ['bob'] })] })
+          : threadsBody({ baseRefName: 'main' }),
+      rest: {
+        'GET /repos/o/r/pulls/1': () => ({ head: { sha: 'abc' } }),
+        'GET /repos/o/r/commits/abc/pulls': () => [
+          { number: 1, state: 'open', head: { sha: 'abc' } },
+          { number: 2, state: 'open', head: { sha: 'abc' } },
+          { number: 3, state: 'closed', head: { sha: 'abc' } },
+          { number: 4, state: 'open', head: { sha: 'other' } },
+        ],
+        'POST /repos/o/r/statuses/abc': (body) => {
+          posted.push(body)
+          return {}
+        },
+      },
+    })
+    assert.equal(await run(ctx.env, { log: ctx.log, fetchImpl: impl, sleepImpl: noSleep }), 0)
+    assert.equal(posted[0].state, 'failure')
+    assert.match(posted[0].description, /^1 review thread/)
+  })
+
+  it('tolerates a non-array commit pulls response', async () => {
+    const ctx = setup({ 'pr-number': '1', 'status-context': 'gate' })
+    const { impl } = fakeFetch({
+      ...cleanRoutes,
+      rest: {
+        'GET /repos/o/r/pulls/1': () => ({ head: { sha: 'abc' } }),
+        'GET /repos/o/r/commits/abc/pulls': () => ({}),
+        'POST /repos/o/r/statuses/abc': () => ({}),
+      },
+    })
+    assert.equal(await run(ctx.env, { log: ctx.log, fetchImpl: impl, sleepImpl: noSleep }), 0)
+  })
+
+  it('posts once per head commit during a sweep', async () => {
+    const ctx = setup({ mode: 'sweep', 'status-context': 'gate' })
+    const posted = []
+    const { impl } = fakeFetch({
+      ...cleanRoutes,
+      rest: {
+        'GET /repos/o/r/pulls?state=open&per_page=100&page=1': () => [{ number: 1 }, { number: 2 }],
+        'GET /repos/o/r/pulls/1': () => ({ head: { sha: 'abc' } }),
+        'GET /repos/o/r/pulls/2': () => ({ head: { sha: 'abc' } }),
+        'GET /repos/o/r/commits/abc/pulls': () => [
+          { number: 1, state: 'open', head: { sha: 'abc' } },
+          { number: 2, state: 'open', head: { sha: 'abc' } },
+        ],
+        'POST /repos/o/r/statuses/abc': (body) => {
+          posted.push(body)
+          return {}
+        },
+      },
+    })
+    assert.equal(await run(ctx.env, { log: ctx.log, fetchImpl: impl, sleepImpl: noSleep }), 0)
+    assert.equal(posted.length, 1)
+  })
+})
+
+describe('merge queue', () => {
+  const SHA = 'a'.repeat(40)
+  function mergeGroupEnv(inputs, payload) {
+    const ctx = setup(inputs, { GITHUB_EVENT_NAME: 'merge_group' })
+    const file = join(ctx.dir, 'event.json')
+    writeFileSync(file, JSON.stringify(payload))
+    ctx.env.GITHUB_EVENT_PATH = file
+    return ctx
+  }
+
+  it('reports success on the merge queue commit', async () => {
+    const ctx = mergeGroupEnv({ 'status-context': 'gate' }, { merge_group: { head_sha: SHA } })
+    const posted = []
+    const { impl } = fakeFetch({
+      rest: {
+        [`POST /repos/o/r/statuses/${SHA}`]: (body) => {
+          posted.push(body)
+          return {}
+        },
+      },
+    })
+    assert.equal(await run(ctx.env, { log: ctx.log, fetchImpl: impl }), 0)
+    assert.equal(posted[0].state, 'success')
+    assert.match(ctx.outputs(), /result=proceed/)
+  })
+
+  it('does nothing without a status context, and fails on a bad payload or API error', async () => {
+    const none = mergeGroupEnv({}, { merge_group: { head_sha: SHA } })
+    assert.equal(await run(none.env, { log: none.log, fetchImpl: fakeFetch({}).impl }), 0)
+
+    const bad = mergeGroupEnv({ 'status-context': 'gate' }, { merge_group: {} })
+    assert.equal(await run(bad.env, { log: bad.log, fetchImpl: fakeFetch({}).impl }), 1)
+
+    const failing = mergeGroupEnv({ 'status-context': 'gate' }, { merge_group: { head_sha: SHA } })
+    assert.equal(await run(failing.env, { log: failing.log, fetchImpl: fakeFetch({}).impl }), 1)
   })
 })

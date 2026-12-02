@@ -2,6 +2,7 @@ import { appendFileSync, readFileSync } from 'node:fs'
 
 import {
   errorMessage,
+  evaluateHeadSha,
   evaluatePullRequest,
   getPullRequest,
   isBlocking,
@@ -10,7 +11,23 @@ import {
   readInputs,
   statusDescription,
   statusState,
+  worstVerdict,
 } from './gate.mjs'
+
+const MERGE_GROUP_DESCRIPTION = 'Merge queue commit: each pull request passed this gate before it joined the queue.'
+
+/**
+ * @param {string | undefined} eventPath
+ * @returns {Record<string, any> | null}
+ */
+function readEvent(eventPath) {
+  if (!eventPath) return null
+  try {
+    return JSON.parse(readFileSync(eventPath, 'utf8'))
+  } catch {
+    return null
+  }
+}
 
 /**
  * Read the pull request number from the triggering event, if it has one.
@@ -19,16 +36,11 @@ import {
  * @returns {number | null}
  */
 export function pullRequestNumberFromEvent(eventPath) {
-  if (!eventPath) return null
-  try {
-    const payload = JSON.parse(readFileSync(eventPath, 'utf8'))
-    const fromPr = payload?.pull_request?.number
-    if (Number.isInteger(fromPr)) return fromPr
-    const fromIssue = payload?.issue?.pull_request ? payload?.issue?.number : null
-    return Number.isInteger(fromIssue) ? fromIssue : null
-  } catch {
-    return null
-  }
+  const payload = readEvent(eventPath)
+  const fromPr = payload?.pull_request?.number
+  if (Number.isInteger(fromPr)) return fromPr
+  const fromIssue = payload?.issue?.pull_request ? payload?.issue?.number : null
+  return Number.isInteger(fromIssue) ? fromIssue : null
 }
 
 /**
@@ -71,6 +83,10 @@ export async function run(env, deps = {}) {
   const gate = { ...inputs.gate, fetchImpl: deps.fetchImpl, sleepImpl: deps.sleepImpl, log }
   const targetUrl = runUrl(env)
 
+  if (env.GITHUB_EVENT_NAME === 'merge_group') {
+    return reportMergeGroup(env, gate, inputs.statusContext, targetUrl, log)
+  }
+
   if (inputs.mode === 'sweep') {
     return sweep(gate, inputs.statusContext, targetUrl, log)
   }
@@ -91,12 +107,14 @@ export async function run(env, deps = {}) {
   if (inputs.statusContext) {
     try {
       const { headSha } = await getPullRequest(inputs.prNumber, gate)
+      const known = new Map([[inputs.prNumber, verdict]])
+      const published = worstVerdict([verdict, ...(await evaluateHeadSha(headSha, gate, known))])
       await postStatus(
         {
           sha: headSha,
           context: inputs.statusContext,
-          state: statusState(verdict.result, gate.failOnUnknown),
-          description: statusDescription(verdict.result, verdict.blockingThreads),
+          state: statusState(published.result, gate.failOnUnknown),
+          description: statusDescription(published.result, published.blockingThreads),
           targetUrl,
         },
         gate,
@@ -115,6 +133,39 @@ export async function run(env, deps = {}) {
   }
 
   return inputs.failJob && isBlocking(verdict.result, gate.failOnUnknown) ? 1 : 0
+}
+
+/**
+ * A merge queue tests a synthetic commit, and a required status must be
+ * reported on it or the queue waits forever. Every pull request in the group
+ * already passed this gate to enter the queue, so report success there.
+ *
+ * @param {NodeJS.ProcessEnv} env
+ * @param {import('./gate.mjs').GateOptions} gate
+ * @param {string} context
+ * @param {string} targetUrl
+ * @param {(line: string) => void} log
+ * @returns {Promise<number>}
+ */
+async function reportMergeGroup(env, gate, context, targetUrl, log) {
+  const sha = readEvent(env.GITHUB_EVENT_PATH)?.merge_group?.head_sha
+  writeOutputs(env.GITHUB_OUTPUT, { result: 'proceed', mergeable: 'skipped', 'review-threads': 'skipped' })
+  if (!context) {
+    log('Merge queue commit — nothing to check.')
+    return 0
+  }
+  if (typeof sha !== 'string' || !/^[0-9a-f]{40}$/.test(sha)) {
+    log('::error::merge_group event has no head_sha.')
+    return 1
+  }
+  try {
+    await postStatus({ sha, context, state: 'success', description: MERGE_GROUP_DESCRIPTION, targetUrl }, gate)
+    log(`Posted status "${context}" on merge queue commit ${sha}.`)
+    return 0
+  } catch (error) {
+    log(`::error::Could not post commit status on the merge queue commit: ${errorMessage(error)}`)
+    return 1
+  }
 }
 
 /**
@@ -138,11 +189,18 @@ async function sweep(gate, context, targetUrl, log) {
   }
   log(`Sweeping ${numbers.length} open pull request(s).`)
 
+  /** @type {Map<number, Awaited<ReturnType<typeof evaluatePullRequest>>>} */
+  const known = new Map()
+  /** @type {Set<string>} */
+  const posted = new Set()
   let failures = 0
   for (const prNumber of numbers) {
     try {
-      const verdict = await evaluatePullRequest(prNumber, gate)
       const { headSha } = await getPullRequest(prNumber, gate)
+      if (posted.has(headSha)) continue
+      if (!known.has(prNumber)) known.set(prNumber, await evaluatePullRequest(prNumber, gate))
+      const own = /** @type {Awaited<ReturnType<typeof evaluatePullRequest>>} */ (known.get(prNumber))
+      const verdict = worstVerdict([own, ...(await evaluateHeadSha(headSha, gate, known))])
       await postStatus(
         {
           sha: headSha,
@@ -153,6 +211,7 @@ async function sweep(gate, context, targetUrl, log) {
         },
         gate,
       )
+      posted.add(headSha)
     } catch (error) {
       failures += 1
       log(`::warning::PR #${prNumber}: ${errorMessage(error)}`)

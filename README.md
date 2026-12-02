@@ -10,48 +10,38 @@ request, and it has no dependencies to install.
 
 ## Quick start
 
-Add `.github/workflows/pr-merge-gate.yml`:
+Copy both files from [`examples/`](examples/) into `.github/workflows/`:
 
-```yaml
-name: PR merge gate
-
-on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-  pull_request_review:
-    types: [submitted, dismissed]
-  pull_request_review_comment:
-    types: [created, edited, deleted]
-  schedule:
-    # Resolving a review thread fires no Actions event. The sweep re-checks
-    # every open pull request so the status turns green without a new push.
-    - cron: '*/15 * * * *'
-
-permissions:
-  contents: read
-
-concurrency:
-  group: pr-merge-gate-${{ github.event.pull_request.number || 'sweep' }}
-  cancel-in-progress: true
-
-jobs:
-  gate:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      pull-requests: read
-      statuses: write
-    steps:
-      - uses: howdycom/pr-merge-gate@v1
-        with:
-          mode: ${{ github.event_name == 'schedule' && 'sweep' || 'check' }}
-          status-context: pr-merge-gate
-```
+- [`pr-merge-gate.yml`](examples/pr-merge-gate.yml) runs the gate and posts a
+  `pr-merge-gate` commit status.
+- [`pr-merge-gate-review-events.yml`](examples/pr-merge-gate-review-events.yml)
+  is a permissionless relay for review events.
 
 Then make the **`pr-merge-gate`** commit status a required check in branch
-protection (or a ruleset). Use the status, not the job name: review events run
-the job on a different check suite, but the status always lands on the pull
-request's head commit.
+protection (or a ruleset). Use the status, not a job name: the status always
+lands on the pull request's head commit.
+
+### Why two files
+
+The gate writes commit statuses, so it must never run a workflow file the pull
+request can edit. `pull_request`, `pull_request_review` and
+`pull_request_review_comment` all run the pull request's own copy of the
+workflow, so a branch could swap the action for a step that marks itself green.
+The example therefore only uses triggers that run the **default branch's**
+workflow:
+
+| Trigger               | Why                                                                 |
+| --------------------- | ------------------------------------------------------------------- |
+| `pull_request_target` | opened, pushed, reopened, ready, back to draft, base branch changed |
+| `workflow_run`        | woken by the relay when a review or review comment lands            |
+| `merge_group`         | reports the status on merge queue commits                           |
+| `schedule`            | thread resolves fire no event; also covers fork pull requests       |
+
+The relay runs the pull request's copy, but it has `permissions: {}` and does
+nothing except finish. Neither file checks out pull request code, so
+`pull_request_target` is safe here.
+
+The new files take effect once they are on the default branch.
 
 ## How a review thread is cleared
 
@@ -61,7 +51,7 @@ request's head commit.
 | `resolve-only`                 | the thread is resolved                                           |
 
 Threads whose comments are all hidden count as cleared. Draft pull requests
-are not checked unless `include-draft: true`. Only review threads count:
+are skipped entirely (conflicts and threads) unless `include-draft: true`. Only review threads count:
 ordinary conversation comments cannot be resolved, so they are not gated.
 
 ## Inputs
@@ -76,7 +66,7 @@ ordinary conversation comments cannot be resolved, so they are not gated.
 | `review-threads`      | `enforce`             | `enforce`, `warn` (annotate only) or `off`.                                                     |
 | `review-threads-mode` | `respond-or-resolve`  | See the table above.                                                                            |
 | `ignore-outdated`     | `false`               | Treat threads on outdated diffs as cleared.                                                     |
-| `include-draft`       | `false`               | Check review threads on drafts too.                                                             |
+| `include-draft`       | `false`               | Check drafts too (conflicts and review threads).                                                |
 | `skip-base-refs`      | (empty)               | Comma- or newline-separated base branches whose pull requests skip the review-thread check.     |
 | `status-context`      | (empty)               | Also post a commit status with this name on the head commit. Needs `statuses: write`.           |
 | `fail-job`            | `true`                | In `check` mode, fail the step when the pull request is blocked.                                |
@@ -116,9 +106,17 @@ jobs:
 | `pull-requests: read` | always                     |
 | `statuses: write`     | when `status-context` is set |
 
-Pull requests from forks get a read-only token, so posting a status fails on
-them. The scheduled sweep runs with a write token and posts it for them.
-Dependabot runs also get a read-only token; the sweep covers those too.
+### Pull requests that share a head commit
+
+A commit status belongs to a commit, not to a pull request. When two open pull
+requests have the same head commit (say one into `main`, one into `develop`),
+the gate evaluates both and publishes the most severe verdict, so one cannot
+turn the other's required check green.
+
+### Merge queues
+
+On `merge_group` the action posts success on the queue commit: every pull
+request in the group already passed the gate to enter the queue.
 
 ## Security
 

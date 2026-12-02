@@ -102,7 +102,8 @@ export function statusDescription(result, blockingThreads) {
 }
 
 /**
- * Evaluate one pull request.
+ * Evaluate one pull request. Drafts are skipped entirely (conflicts and review
+ * threads) unless `includeDraft` is set: a draft cannot be merged anyway.
  *
  * @param {number} prNumber
  * @param {GateOptions} options
@@ -110,7 +111,15 @@ export function statusDescription(result, blockingThreads) {
  */
 export async function evaluatePullRequest(prNumber, options) {
   const { log } = options
-  const mergeable = options.checkConflicts ? await checkMergeable(prNumber, options) : 'skipped'
+  const conflicts = options.checkConflicts
+    ? await checkMergeable(prNumber, options)
+    : { status: 'skipped', isDraft: false }
+  if (conflicts.isDraft && !options.includeDraft) {
+    log('Pull request is a draft — merge gate not enforced.')
+    log(`pr_merge_gate_verdict pr=${prNumber} result=skipped mergeable=skipped review_threads=skipped`)
+    return { result: 'skipped', mergeable: 'skipped', review: 'skipped', blockingThreads: 0 }
+  }
+  const mergeable = conflicts.status
   const { review, blockingThreads } =
     options.reviewThreads === 'off'
       ? { review: 'skipped', blockingThreads: 0 }
@@ -120,10 +129,55 @@ export async function evaluatePullRequest(prNumber, options) {
   return { result, mergeable, review, blockingThreads }
 }
 
+const SEVERITY = /** @type {const} */ ({
+  skipped: 0,
+  proceed: 1,
+  unknown: 2,
+  conflict: 3,
+  'unresolved-comments': 4,
+  error: 5,
+})
+
+/**
+ * Pick the verdict that must win when several pull requests share one head
+ * commit. A commit status is stored per SHA, not per pull request, so the most
+ * severe verdict is the only safe one to publish.
+ *
+ * @template {{ result: GateResult }} T
+ * @param {T[]} verdicts
+ * @returns {T}
+ */
+export function worstVerdict(verdicts) {
+  return verdicts.reduce((worst, next) => (SEVERITY[next.result] > SEVERITY[worst.result] ? next : worst))
+}
+
+/**
+ * Evaluate every open pull request whose head is `sha` and return the most
+ * severe verdict, so pull requests that share a commit cannot overwrite one
+ * another's status. `known` holds verdicts already computed in this run.
+ *
+ * @param {string} sha
+ * @param {GateOptions} options
+ * @param {Map<number, Awaited<ReturnType<typeof evaluatePullRequest>>>} known
+ */
+export async function evaluateHeadSha(sha, options, known) {
+  const list = await rest('GET', `/repos/${options.owner}/${options.repo}/commits/${sha}/pulls`, options)
+  const numbers = (Array.isArray(list) ? list : [])
+    .filter((pr) => pr?.state === 'open' && pr?.head?.sha === sha && Number.isInteger(pr?.number))
+    .map((pr) => pr.number)
+  /** @type {Awaited<ReturnType<typeof evaluatePullRequest>>[]} */
+  const verdicts = []
+  for (const prNumber of numbers) {
+    if (!known.has(prNumber)) known.set(prNumber, await evaluatePullRequest(prNumber, options))
+    verdicts.push(/** @type {Awaited<ReturnType<typeof evaluatePullRequest>>} */ (known.get(prNumber)))
+  }
+  return verdicts
+}
+
 /**
  * @param {number} prNumber
  * @param {GateOptions} options
- * @returns {Promise<string>}
+ * @returns {Promise<{ status: string, isDraft: boolean }>}
  */
 async function checkMergeable(prNumber, options) {
   const { log } = options
@@ -139,6 +193,9 @@ async function checkMergeable(prNumber, options) {
       sleepImpl: options.sleepImpl,
       graphqlUrl: options.graphqlUrl,
     })
+    if (outcome.isDraft && !options.includeDraft) {
+      return { status: 'skipped', isDraft: true }
+    }
     if (outcome.status === 'conflict') {
       log(`::error::${outcome.reason}`)
     } else if (outcome.status === 'unknown') {
@@ -147,10 +204,10 @@ async function checkMergeable(prNumber, options) {
     } else {
       log(outcome.reason)
     }
-    return outcome.status
+    return { status: outcome.status, isDraft: false }
   } catch (error) {
     log(`::error::Failed to read mergeability: ${errorMessage(error)}`)
-    return 'error'
+    return { status: 'error', isDraft: false }
   }
 }
 

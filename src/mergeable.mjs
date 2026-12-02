@@ -101,7 +101,7 @@ function normalizeState(state) {
  * @param {(url: string, init: RequestInit) => Promise<Response>} [options.fetchImpl]
  * @param {string} [options.graphqlUrl]
  * @param {(ms: number) => Promise<void>} [options.sleepImpl]
- * @returns {Promise<{ status: 'proceed' | 'conflict' | 'unknown', reason: string, mergeable?: string, mergeStateStatus?: string }>}
+ * @returns {Promise<{ status: 'proceed' | 'conflict' | 'unknown', reason: string, mergeable?: string, mergeStateStatus?: string, isDraft?: boolean }>}
  */
 export async function pollPrMergeability({
   owner,
@@ -119,7 +119,7 @@ export async function pollPrMergeability({
   }
 
   let last =
-    /** @type {{ status: 'proceed' | 'conflict' | 'unknown', reason: string, mergeable?: string, mergeStateStatus?: string }} */ ({
+    /** @type {{ status: 'proceed' | 'conflict' | 'unknown', reason: string, mergeable?: string, mergeStateStatus?: string, isDraft?: boolean }} */ ({
       status: 'unknown',
       reason: 'No mergeability response yet.',
     })
@@ -137,9 +137,10 @@ export async function pollPrMergeability({
       ...evaluateMergeability(payload),
       mergeable: payload.mergeable,
       mergeStateStatus: payload.mergeStateStatus,
+      isDraft: payload.isDraft,
     }
 
-    if (last.status !== 'unknown') {
+    if (last.status !== 'unknown' || payload.isDraft) {
       return last
     }
 
@@ -167,6 +168,7 @@ async function fetchMergeability({ owner, repo, prNumber, token, fetchImpl, grap
         pullRequest(number: $number) {
           mergeable
           mergeStateStatus
+          isDraft
           baseRefName
           headRefName
         }
@@ -206,6 +208,7 @@ async function fetchMergeability({ owner, repo, prNumber, token, fetchImpl, grap
   return {
     mergeable: pr.mergeable,
     mergeStateStatus: pr.mergeStateStatus,
+    isDraft: pr.isDraft === true,
     baseRefName: pr.baseRefName,
     headRefName: pr.headRefName,
   }
