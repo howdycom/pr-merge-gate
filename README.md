@@ -68,7 +68,7 @@ ordinary conversation comments cannot be resolved, so they are not gated.
 | `ignore-outdated`     | `false`               | Treat threads on outdated diffs as cleared.                                                     |
 | `include-draft`       | `false`               | Check drafts too (conflicts and review threads).                                                |
 | `skip-base-refs`      | (empty)               | Comma- or newline-separated base branches whose pull requests skip the review-thread check.     |
-| `status-context`      | (empty)               | Also post a commit status with this name on the head commit. Needs `statuses: write`.           |
+| `status-context`      | (empty)               | Post a commit status on the head commit. Skip an unchanged state and description. Needs `statuses: write`. |
 | `fail-job`            | `true`                | In `check` mode, fail the step when the pull request is blocked.                                |
 | `max-attempts`        | `15`                  | Mergeability polls while GitHub computes it.                                                    |
 | `delay-seconds`       | `2`                   | Seconds between polls.                                                                          |
@@ -117,6 +117,14 @@ turn the other's required check green.
 
 On `merge_group` the action posts success on the queue commit: every pull
 request in the group already passed the gate to enter the queue.
+
+### Unchanged statuses
+
+The sweep runs every 15 minutes. GitHub allows 1000 statuses per commit SHA
+and context, and creating another one fails. Before it posts, the action
+reads the combined status and skips the write when that context already has
+the same state and description. A changed verdict is still posted. The link
+on an unchanged status keeps pointing at the run that first published it.
 
 ## Security
 

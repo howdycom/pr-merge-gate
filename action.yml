@@ -47,7 +47,7 @@ inputs:
     required: false
     default: ''
   status-context:
-    description: When set, also post a commit status with this context on the pull request head. Needs statuses write permission.
+    description: When set, post a commit status with this context on the pull request head. Skips the write when that context already has the same state and description. Needs statuses write permission.
     required: false
     default: ''
   fail-job:

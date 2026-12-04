@@ -171,7 +171,8 @@ async function reportMergeGroup(env, gate, context, targetUrl, log) {
 /**
  * Re-evaluate every open pull request and refresh its commit status. Resolving
  * a review thread in the GitHub UI fires no Actions event, so a schedule is the
- * only way a failed status turns green without a new push.
+ * only way a failed status turns green without a new push. An unchanged status
+ * is not posted again: GitHub allows 1000 statuses per SHA and context.
  *
  * @param {import('./gate.mjs').GateOptions} gate
  * @param {string} context

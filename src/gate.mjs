@@ -18,6 +18,8 @@ import {
 
 const MAX_LISTED_THREADS = 10
 const STATUS_DESCRIPTION_MAX = 140
+const STATUS_PAGE_SIZE = 100
+const STATUS_MAX_PAGES = 10
 const SWEEP_PAGE_SIZE = 100
 const SWEEP_MAX_PAGES = 10
 const USER_AGENT = 'pr-merge-gate'
@@ -315,7 +317,42 @@ export async function getPullRequest(prNumber, options) {
 }
 
 /**
- * Post a commit status on the pull request head.
+ * Latest commit status for one context, or null when that context has none.
+ * The combined-status endpoint returns the newest status per context.
+ * Callers skip a POST when this already matches, because GitHub keeps at
+ * most 1000 statuses per SHA and context.
+ *
+ * @param {string} sha
+ * @param {string} context
+ * @param {GateOptions} options
+ * @returns {Promise<{ state: string, description: string } | null>}
+ */
+export async function latestStatus(sha, context, options) {
+  for (let page = 1; page <= STATUS_MAX_PAGES; page++) {
+    const body = /** @type {{ statuses?: unknown, total_count?: unknown } | null} */ (
+      await rest(
+        'GET',
+        `/repos/${options.owner}/${options.repo}/commits/${sha}/status?per_page=${STATUS_PAGE_SIZE}&page=${page}`,
+        options,
+      )
+    )
+    const statuses = Array.isArray(body?.statuses) ? body.statuses : []
+    const match = statuses.find((status) => status?.context === context)
+    if (match) {
+      return {
+        state: typeof match.state === 'string' ? match.state : '',
+        description: typeof match.description === 'string' ? match.description : '',
+      }
+    }
+    const total = typeof body?.total_count === 'number' ? body.total_count : statuses.length
+    if (statuses.length === 0 || page * STATUS_PAGE_SIZE >= total) return null
+  }
+  return null
+}
+
+/**
+ * Post a commit status on the pull request head. Does nothing when the
+ * latest status for this context already has the same state and description.
  *
  * @param {object} input
  * @param {string} input.sha
@@ -326,6 +363,11 @@ export async function getPullRequest(prNumber, options) {
  * @param {GateOptions} options
  */
 export async function postStatus({ sha, context, state, description, targetUrl }, options) {
+  const current = await latestStatus(sha, context, options)
+  if (current && current.state === state && current.description === description) {
+    options.log(`Status "${context}" on ${sha} is already ${state} with the same description; not posting again.`)
+    return
+  }
   await rest('POST', `/repos/${options.owner}/${options.repo}/statuses/${sha}`, options, {
     state,
     context,

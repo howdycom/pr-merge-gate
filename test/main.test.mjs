@@ -8,6 +8,7 @@ import {
   combineResult,
   errorMessage,
   isBlocking,
+  latestStatus,
   readInputs,
   statusDescription,
   statusState,
@@ -358,6 +359,190 @@ describe('shared head commits', () => {
     })
     assert.equal(await run(ctx.env, { log: ctx.log, fetchImpl: impl, sleepImpl: noSleep }), 0)
     assert.equal(posted.length, 1)
+  })
+})
+
+const PROCEED_DESCRIPTION = 'No merge conflicts and no review threads waiting on the author.'
+
+describe('unchanged commit statuses', () => {
+  function statusRoute(body) {
+    return {
+      'GET /repos/o/r/commits/abc/status?per_page=100&page=1': () => body,
+    }
+  }
+
+  it('does not post when the latest status already matches', async () => {
+    const ctx = setup({ 'pr-number': '1', 'status-context': 'gate' })
+    const posted = []
+    const { impl, calls } = fakeFetch({
+      ...cleanRoutes,
+      rest: {
+        'GET /repos/o/r/pulls/1': () => ({ head: { sha: 'abc' } }),
+        ...statusRoute({
+          statuses: [{ context: 'other', state: 'failure', description: 'nope' }, { context: 'gate', state: 'success', description: PROCEED_DESCRIPTION }],
+          total_count: 2,
+        }),
+        'POST /repos/o/r/statuses/abc': (body) => {
+          posted.push(body)
+          return {}
+        },
+      },
+    })
+    assert.equal(await run(ctx.env, { log: ctx.log, fetchImpl: impl, sleepImpl: noSleep }), 0)
+    assert.deepEqual(posted, [])
+    assert.ok(ctx.lines.some((line) => line.includes('not posting again')))
+    assert.ok(calls.some((call) => call.url.includes('/commits/abc/status?')))
+  })
+
+  it('posts when the state or the description differs, and when none exists', async () => {
+    const changed = setup({ 'pr-number': '1', 'status-context': 'gate' })
+    const posted = []
+    const { impl } = fakeFetch({
+      ...cleanRoutes,
+      rest: {
+        'GET /repos/o/r/pulls/1': () => ({ head: { sha: 'abc' } }),
+        ...statusRoute({
+          statuses: [{ context: 'gate', state: 'failure', description: PROCEED_DESCRIPTION }],
+          total_count: 1,
+        }),
+        'POST /repos/o/r/statuses/abc': (body) => {
+          posted.push(body)
+          return {}
+        },
+      },
+    })
+    assert.equal(await run(changed.env, { log: changed.log, fetchImpl: impl, sleepImpl: noSleep }), 0)
+    assert.equal(posted[0].state, 'success')
+
+    const described = setup({ 'pr-number': '1', 'status-context': 'gate' })
+    const describedPosts = []
+    const { impl: describedImpl } = fakeFetch({
+      ...cleanRoutes,
+      rest: {
+        'GET /repos/o/r/pulls/1': () => ({ head: { sha: 'abc' } }),
+        ...statusRoute({
+          statuses: [{ context: 'gate', state: 'success', description: 'stale' }],
+          total_count: 1,
+        }),
+        'POST /repos/o/r/statuses/abc': (body) => {
+          describedPosts.push(body)
+          return {}
+        },
+      },
+    })
+    assert.equal(await run(described.env, { log: described.log, fetchImpl: describedImpl, sleepImpl: noSleep }), 0)
+    assert.equal(describedPosts[0].description, PROCEED_DESCRIPTION)
+  })
+
+  it('fails the check when the current status cannot be read', async () => {
+    const ctx = setup({ 'pr-number': '1', 'status-context': 'gate' })
+    const { impl } = fakeFetch({
+      ...cleanRoutes,
+      rest: {
+        'GET /repos/o/r/pulls/1': () => ({ head: { sha: 'abc' } }),
+        'GET /repos/o/r/commits/abc/status?per_page=100&page=1': () => ({ status: 500, text: 'boom' }),
+      },
+    })
+    assert.equal(await run(ctx.env, { log: ctx.log, fetchImpl: impl, sleepImpl: noSleep }), 1)
+    assert.ok(ctx.lines.some((line) => line.includes('Could not post commit status')))
+  })
+
+  it('skips unchanged heads during a sweep and still posts a new verdict', async () => {
+    const ctx = setup({ mode: 'sweep', 'status-context': 'gate' })
+    const posted = []
+    const { impl } = fakeFetch({
+      ...cleanRoutes,
+      rest: {
+        'GET /repos/o/r/pulls?state=open&per_page=100&page=1': () => [{ number: 1 }, { number: 2 }],
+        'GET /repos/o/r/pulls/1': () => ({ head: { sha: 'same' } }),
+        'GET /repos/o/r/pulls/2': () => ({ head: { sha: 'next' } }),
+        'GET /repos/o/r/commits/same/status?per_page=100&page=1': () => ({
+          statuses: [{ context: 'gate', state: 'success', description: PROCEED_DESCRIPTION }],
+          total_count: 1,
+        }),
+        'GET /repos/o/r/commits/next/status?per_page=100&page=1': () => ({
+          statuses: [{ context: 'gate', state: 'pending', description: '' }],
+          total_count: 1,
+        }),
+        'POST /repos/o/r/statuses/next': (body) => {
+          posted.push(body)
+          return {}
+        },
+      },
+    })
+    assert.equal(await run(ctx.env, { log: ctx.log, fetchImpl: impl, sleepImpl: noSleep }), 0)
+    assert.equal(posted.length, 1)
+    assert.equal(posted[0].state, 'success')
+    assert.ok(ctx.lines.some((line) => line.includes('not posting again')))
+  })
+})
+
+describe('latestStatus', () => {
+  function options(fetchImpl) {
+    return { owner: 'o', repo: 'r', token: 't', apiUrl: 'https://api.github.com', fetchImpl, log: () => {} }
+  }
+
+  it('normalizes a match and stops when the context is absent', async () => {
+    const weird = fakeFetch({
+      rest: {
+        'GET /repos/o/r/commits/abc/status?per_page=100&page=1': () => ({
+          statuses: [null, { context: 'gate', state: 1, description: null }],
+          total_count: 1,
+        }),
+      },
+    })
+    assert.deepEqual(await latestStatus('abc', 'gate', options(weird.impl)), { state: '', description: '' })
+
+    const missing = fakeFetch({
+      rest: {
+        'GET /repos/o/r/commits/abc/status?per_page=100&page=1': () => ({ statuses: {}, total_count: 'nope' }),
+      },
+    })
+    assert.equal(await latestStatus('abc', 'gate', options(missing.impl)), null)
+
+    const empty = fakeFetch({
+      rest: {
+        'GET /repos/o/r/commits/abc/status?per_page=100&page=1': () => ({ statuses: [], total_count: 40 }),
+      },
+    })
+    assert.equal(await latestStatus('abc', 'gate', options(empty.impl)), null)
+
+    const short = fakeFetch({
+      rest: {
+        'GET /repos/o/r/commits/abc/status?per_page=100&page=1': () => ({
+          statuses: [{ context: 'other', state: 'success', description: 'x' }],
+        }),
+      },
+    })
+    assert.equal(await latestStatus('abc', 'gate', options(short.impl)), null)
+
+    const blank = fakeFetch({
+      rest: { 'GET /repos/o/r/commits/abc/status?per_page=100&page=1': () => null },
+    })
+    assert.equal(await latestStatus('abc', 'gate', options(blank.impl)), null)
+  })
+
+  it('reads later pages and gives up after the page cap', async () => {
+    const page = (n) => `GET /repos/o/r/commits/abc/status?per_page=100&page=${n}`
+    const fillers = Array.from({ length: 100 }, (_, index) => ({ context: `other-${index}`, state: 'success', description: 'x' }))
+    const found = fakeFetch({
+      rest: {
+        [page(1)]: () => ({ statuses: fillers, total_count: 101 }),
+        [page(2)]: () => ({
+          statuses: [{ context: 'gate', state: 'failure', description: 'blocked' }],
+          total_count: 101,
+        }),
+      },
+    })
+    assert.deepEqual(await latestStatus('abc', 'gate', options(found.impl)), { state: 'failure', description: 'blocked' })
+
+    const capped = fakeFetch({
+      rest: Object.fromEntries(
+        Array.from({ length: 10 }, (_, index) => [page(index + 1), () => ({ statuses: fillers, total_count: 5000 })]),
+      ),
+    })
+    assert.equal(await latestStatus('abc', 'gate', options(capped.impl)), null)
+    assert.equal(capped.calls.length, 10)
   })
 })
 

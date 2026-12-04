@@ -24,7 +24,12 @@ export function fakeFetch(routes) {
     const path = url.replace(/^https?:\/\/[^/]+/, '')
     const key = `${init.method} ${path}`
     const handler =
-      routes.rest?.[key] ?? (/^GET \/repos\/[^/]+\/[^/]+\/commits\/[^/]+\/pulls$/.test(key) ? () => [] : undefined)
+      routes.rest?.[key] ??
+      (/^GET \/repos\/[^/]+\/[^/]+\/commits\/[^/]+\/pulls$/.test(key)
+        ? () => []
+        : /^GET \/repos\/[^/]+\/[^/]+\/commits\/[^/]+\/status(?:\?.*)?$/.test(key)
+          ? () => ({ state: 'pending', statuses: [], total_count: 0 })
+          : undefined)
     if (!handler) return respond({ status: 404, text: `no route ${key}` })
     return respond(handler(init.body ? JSON.parse(String(init.body)) : undefined))
   }
